@@ -331,6 +331,7 @@ let state = {
 };
 
 function loadMemory() {
+  const toFiniteNonNeg = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
   if (fs.existsSync(MEMORY_FILE)) {
     try {
       const data = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8'));
@@ -342,7 +343,22 @@ function loadMemory() {
           ...data,
           date: today
         };
-        if (state.dailyMax && (!state.pvMax || state.pvMax < state.dailyMax * 1000)) {
+        state.pvMax = toFiniteNonNeg(state.pvMax);
+        state.pvSum = toFiniteNonNeg(state.pvSum);
+        state.pvCount = toFiniteNonNeg(state.pvCount);
+        state.loadMax = toFiniteNonNeg(state.loadMax);
+        state.loadSum = toFiniteNonNeg(state.loadSum);
+        state.loadCount = toFiniteNonNeg(state.loadCount);
+        state.gridExportMax = toFiniteNonNeg(state.gridExportMax);
+        state.gridImportMax = toFiniteNonNeg(state.gridImportMax);
+        state.energyTodayKwh = toFiniteNonNeg(state.energyTodayKwh);
+        state.midnightLifetimeKwh = toFiniteNonNeg(state.midnightLifetimeKwh);
+        state.lastLifetimeKwh = toFiniteNonNeg(state.lastLifetimeKwh);
+        if (state.pvMax === 0) state.pvMaxTime = '--:--';
+        if (state.loadMax === 0) state.loadMaxTime = '--:--';
+        if (state.gridExportMax === 0) state.gridExportMaxTime = '--:--';
+        if (state.gridImportMax === 0) state.gridImportMaxTime = '--:--';
+        if (state.dailyMax && !state.pvMax) {
           state.pvMax = Math.round(state.dailyMax * 1000);
           if (!state.pvMaxTime || state.pvMaxTime === '--:--') state.pvMaxTime = '14:15';
         }
@@ -496,6 +512,14 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
     req.writeUInt16BE(regCount, 10);  // Quantitat de registres
 
     let chunks = [];
+    const fail = (err) => {
+      if (!isDone) {
+        isDone = true;
+        clearTimeout(timer);
+        socket.destroy();
+        reject(err);
+      }
+    };
 
     socket.connect(port, ip, () => {
       socket.write(req);
@@ -505,7 +529,22 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
       chunks.push(data);
       const total = Buffer.concat(chunks);
       if (total.length >= 9) {
+        const respTxId = total.readUInt16BE(0);
+        if (respTxId !== txId) {
+          return fail(new Error(`Modbus txId no coincideix (esperat ${txId}, rebut ${respTxId})`));
+        }
+        const funcCode = total.readUInt8(7);
+        if ((funcCode & 0x80) !== 0) {
+          return fail(new Error(`Modbus Exception (codi ${total.readUInt8(8)})`));
+        }
+        if (funcCode !== 3) {
+          return fail(new Error(`Modbus Function Code inesperat (${funcCode})`));
+        }
+        const expectedBytes = regCount * 2;
         const byteCount = total.readUInt8(8);
+        if (byteCount !== expectedBytes) {
+          return fail(new Error(`Modbus byteCount inesperat (esperat ${expectedBytes}, rebut ${byteCount})`));
+        }
         if (total.length >= 9 + byteCount) {
           if (!isDone) {
             isDone = true;
@@ -518,14 +557,7 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
       }
     });
 
-    socket.on('error', (err) => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        socket.destroy();
-        reject(err);
-      }
-    });
+    socket.on('error', (err) => fail(err));
 
     socket.on('close', () => {
       if (!isDone) {
@@ -537,16 +569,50 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
   });
 }
 
+const isValidSunSpecSf = (sf) => Number.isInteger(sf) && sf >= -10 && sf <= 10;
+
+async function readSunSpecBlock(startAddr, regCount, expectedModelIds, maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const pdu = await readModbusRegisters(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT_ID, startAddr, regCount);
+      const modelId = pdu.readUInt16BE(0);
+      if (!expectedModelIds.includes(modelId)) {
+        throw new Error(`SunSpec Model ID inesperat a ${startAddr} (esperat ${expectedModelIds.join('/')}, rebut ${modelId})`);
+      }
+      return pdu;
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        console.warn(`⚠️ [Modbus] Reintent ${attempt}/${maxAttempts} a ${startAddr}: ${err.message}`);
+        await new Promise(r => setTimeout(r, 250));
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
 async function fetchSolarEdgeDataModbus() {
   // Model SunSpec 101/103 (Inversor SolarEdge): registre 40069, 40 registres
-  const inv = await readModbusRegisters(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT_ID, 40069, 40);
+  const inv = await readSunSpecBlock(40069, 40, [101, 103]);
   const pvRaw = inv.readInt16BE(14 * 2);
   const pvSf = inv.readInt16BE(15 * 2);
+  if (pvRaw === -32768 || !isValidSunSpecSf(pvSf)) {
+    throw new Error(`Lectura PV invàlida (raw=${pvRaw}, sf=${pvSf})`);
+  }
   const pvWatts = Math.max(0, pvRaw * Math.pow(10, pvSf));
+  if (!Number.isFinite(pvWatts) || pvWatts > 50000) {
+    throw new Error(`Potència PV fora de rang (${pvWatts} W)`);
+  }
 
   const lifeRaw = inv.readUInt32BE(24 * 2);
   const lifeSf = inv.readInt16BE(26 * 2);
+  if (!isValidSunSpecSf(lifeSf)) {
+    throw new Error(`Factor d'escala energia acumulada invàlid (sf=${lifeSf})`);
+  }
   const lifetimeKwh = (lifeRaw * Math.pow(10, lifeSf)) / 1000;
+  if (!Number.isFinite(lifetimeKwh) || lifetimeKwh < 0) {
+    throw new Error(`Energia acumulada invàlida (${lifetimeKwh} kWh)`);
+  }
   const status = inv.readUInt16BE(38 * 2);
 
   state.lastLifetimeKwh = lifetimeKwh;
@@ -556,23 +622,24 @@ async function fetchSolarEdgeDataModbus() {
   const energyTodayKwh = Math.max(0, lifetimeKwh - state.midnightLifetimeKwh);
   state.energyTodayKwh = Math.round(energyTodayKwh * 1000) / 1000;
 
-  // Pausa de 120ms abans de consultar el comptador (l'inversor només accepta 1 connexió Modbus concurrent)
-  await new Promise(r => setTimeout(r, 120));
+  // Pausa de 250ms abans de consultar el comptador (l'inversor només accepta 1 connexió Modbus concurrent)
+  await new Promise(r => setTimeout(r, 250));
 
-  let gridWatts = 0;
-  try {
-    // Model SunSpec 203 (Comptador d'energia xarxa): registre 40188, 30 registres
-    const meter = await readModbusRegisters(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT_ID, 40188, 30);
-    const gridRaw = meter.readInt16BE(18 * 2);
-    const gridSf = meter.readInt16BE(22 * 2);
-    const rawGridWatts = gridRaw * Math.pow(10, gridSf);
-    // En aquesta instal·lació física (orientació pinces TI / comptador), el registre
-    // és positiu en injectar excedent a la xarxa i negatiu en consumir de la xarxa.
-    // Invertim el signe per al conveni del bot (+ comprant de xarxa, - venent excedent):
-    gridWatts = -rawGridWatts;
-  } catch (meterErr) {
-    console.warn('⚠️ [Modbus] Error llegint comptador (Model 203):', meterErr.message);
+  // Model SunSpec 201/203/204 (Comptador d'energia xarxa): registre 40188, 30 registres
+  const meter = await readSunSpecBlock(40188, 30, [201, 203, 204]);
+  const gridRaw = meter.readInt16BE(18 * 2);
+  const gridSf = meter.readInt16BE(22 * 2);
+  if (gridRaw === -32768 || !isValidSunSpecSf(gridSf)) {
+    throw new Error(`Lectura comptador xarxa invàlida (raw=${gridRaw}, sf=${gridSf})`);
   }
+  const rawGridWatts = gridRaw * Math.pow(10, gridSf);
+  if (!Number.isFinite(rawGridWatts) || Math.abs(rawGridWatts) > 50000) {
+    throw new Error(`Potència xarxa fora de rang (${rawGridWatts} W)`);
+  }
+  // En aquesta instal·lació física (orientació pinces TI / comptador), el registre
+  // és positiu en injectar excedent a la xarxa i negatiu en consumir de la xarxa.
+  // Invertim el signe per al conveni del bot (+ comprant de xarxa, - venent excedent):
+  const gridWatts = -rawGridWatts;
 
   // Conservació d'energia: Consum casa = Producció solar + Balanç de xarxa (+ consum xarxa, - injecció excedent)
   const loadWatts = Math.max(0, pvWatts + gridWatts);
@@ -659,6 +726,10 @@ async function fetchSolarOverviewEnergy(force = false) {
 // Estadístiques Diàries
 // ------------------------------------------------------------------------------
 function updateDailyStats(pvKw, loadKw, gridKw, energyKwh) {
+  if (!Number.isFinite(pvKw) || !Number.isFinite(loadKw) || !Number.isFinite(gridKw)) {
+    console.warn('⚠️ [STATS] Valors no finits ignorats:', { pvKw, loadKw, gridKw });
+    return;
+  }
   const timeStr = new Date().toLocaleTimeString('ca-ES', { hour: '2-digit', minute: '2-digit' });
   const pvW = pvKw * 1000;
   const loadW = loadKw * 1000;
@@ -903,6 +974,11 @@ async function updateLiveDashboard(forceNew = false) {
     const pvKw = flow.PV?.currentPower || 0;
     const loadKw = flow.LOAD?.currentPower || 0;
     const gridKw = flow.gridKwSigned !== undefined ? flow.gridKwSigned : (flow.GRID?.currentPower || 0);
+
+    if (!Number.isFinite(pvKw) || !Number.isFinite(loadKw) || !Number.isFinite(gridKw)) {
+      console.warn('⚠️ [LIVE] Lectura amb valors no finits descartada:', { pvKw, loadKw, gridKw });
+      return;
+    }
 
     // Energia acumulada avui (de Modbus o fallback a Cloud overview)
     const energyKwh = flow.energyTodayKwh !== undefined ? flow.energyTodayKwh : await fetchSolarOverviewEnergy();
