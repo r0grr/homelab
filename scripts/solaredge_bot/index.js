@@ -17,7 +17,7 @@ const MODBUS_ENABLED = process.env.MODBUS_ENABLED !== 'false';
 const MODBUS_HOST = process.env.MODBUS_INVERTER_IP || '192.168.2.213';
 const MODBUS_PORT = parseInt(process.env.MODBUS_INVERTER_PORT, 10) || 1502;
 const MODBUS_UNIT_ID = parseInt(process.env.MODBUS_UNIT_ID, 10) || 2;
-const MODBUS_TIMEOUT_MS = parseInt(process.env.MODBUS_TIMEOUT_MS, 10) || 4000;
+const MODBUS_TIMEOUT_MS = parseInt(process.env.MODBUS_TIMEOUT_MS, 10) || 6000;
 
 const MQTT_HOST = process.env.MQTT_BROKER_HOST || 'mosquitto';
 const MQTT_PORT = process.env.MQTT_PORT || 1883;
@@ -313,6 +313,7 @@ let state = {
   summarySentDate: null,
   currentConsumptionTierIndex: -1,
   lastAlertMessageId: null,
+  pendingDeleteAlertIds: [],
   pvMax: 0,
   pvMaxTime: '--:--',
   pvSum: 0,
@@ -332,6 +333,7 @@ let state = {
 
 function loadMemory() {
   const toFiniteNonNeg = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  const sanitizeIdList = (arr) => (Array.isArray(arr) ? [...new Set(arr.filter((id) => Number.isInteger(id) && id > 0))] : []);
   if (fs.existsSync(MEMORY_FILE)) {
     try {
       const data = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8'));
@@ -354,6 +356,8 @@ function loadMemory() {
         state.energyTodayKwh = toFiniteNonNeg(state.energyTodayKwh);
         state.midnightLifetimeKwh = toFiniteNonNeg(state.midnightLifetimeKwh);
         state.lastLifetimeKwh = toFiniteNonNeg(state.lastLifetimeKwh);
+        state.lastAlertMessageId = Number.isInteger(state.lastAlertMessageId) && state.lastAlertMessageId > 0 ? state.lastAlertMessageId : null;
+        state.pendingDeleteAlertIds = sanitizeIdList(state.pendingDeleteAlertIds);
         if (state.pvMax === 0) state.pvMaxTime = '--:--';
         if (state.loadMax === 0) state.loadMaxTime = '--:--';
         if (state.gridExportMax === 0) state.gridExportMaxTime = '--:--';
@@ -364,6 +368,11 @@ function loadMemory() {
         }
       } else {
         state.date = today;
+        const leftoverPending = sanitizeIdList(data.pendingDeleteAlertIds);
+        if (Number.isInteger(data.lastAlertMessageId) && data.lastAlertMessageId > 0 && !leftoverPending.includes(data.lastAlertMessageId)) {
+          leftoverPending.push(data.lastAlertMessageId);
+        }
+        state.pendingDeleteAlertIds = leftoverPending;
       }
     } catch (e) {
       console.error('Error llegint memoria.json:', e.message);
@@ -489,19 +498,70 @@ function getSkyCondition(solarRadVal, maxRadVal, sunriseStr, sunsetStr) {
 // ------------------------------------------------------------------------------
 // Consulta Modbus TCP Local (i fallback a Cloud API)
 // ------------------------------------------------------------------------------
+let nextModbusTxId = Math.floor(Math.random() * 60000) + 1;
+const recentModbusRequests = []; // { txId, startAddr, regCount, sentAt }
+
+function recordModbusRequest(txId, startAddr, regCount) {
+  const now = Date.now();
+  recentModbusRequests.push({ txId, startAddr, regCount, sentAt: now });
+  while (recentModbusRequests.length > 10 || (recentModbusRequests.length > 0 && now - recentModbusRequests[0].sentAt > 15000)) {
+    recentModbusRequests.shift();
+  }
+}
+
+function matchesRecentModbusRequest(respTxId, startAddr, regCount) {
+  const now = Date.now();
+  return recentModbusRequests.some(
+    (r) => r.txId === respTxId && r.startAddr === startAddr && r.regCount === regCount && (now - r.sentAt) <= 15000
+  );
+}
+
 function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = MODBUS_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
     let isDone = false;
-    let timer = setTimeout(() => {
+    let buffer = Buffer.alloc(0);
+    let fallbackPdu = null;
+    let fallbackTxId = null;
+    let drainTimer = null;
+    let lastUnexpectedTxId = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+    };
+
+    const succeed = (pdu) => {
       if (!isDone) {
         isDone = true;
-        socket.destroy();
-        reject(new Error(`Modbus TCP Timeout (${timeoutMs}ms)`));
+        cleanup();
+        socket.end();
+        resolve(pdu);
       }
+    };
+
+    const fail = (err) => {
+      if (!isDone) {
+        isDone = true;
+        cleanup();
+        socket.destroy();
+        reject(err);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (fallbackPdu) {
+        console.warn(`⚠️ [Modbus] Resposta desfasada 1 trama recuperada a ${startAddr} (txId=${fallbackTxId}, esperat=${txId}).`);
+        return succeed(fallbackPdu);
+      }
+      fail(new Error(`Modbus TCP Timeout (${timeoutMs}ms)`));
     }, timeoutMs);
 
-    const txId = Math.floor(Math.random() * 65535);
+    nextModbusTxId = (nextModbusTxId % 65535) + 1;
+    const txId = nextModbusTxId;
     const req = Buffer.alloc(12);
     req.writeUInt16BE(txId, 0);      // Transaction ID
     req.writeUInt16BE(0, 2);         // Protocol ID (0 = Modbus TCP)
@@ -511,48 +571,63 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
     req.writeUInt16BE(startAddr, 8);  // Adreça registre inici
     req.writeUInt16BE(regCount, 10);  // Quantitat de registres
 
-    let chunks = [];
-    const fail = (err) => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        socket.destroy();
-        reject(err);
-      }
-    };
-
     socket.connect(port, ip, () => {
+      recordModbusRequest(txId, startAddr, regCount);
       socket.write(req);
     });
 
     socket.on('data', (data) => {
-      chunks.push(data);
-      const total = Buffer.concat(chunks);
-      if (total.length >= 9) {
-        const respTxId = total.readUInt16BE(0);
-        if (respTxId !== txId) {
-          return fail(new Error(`Modbus txId no coincideix (esperat ${txId}, rebut ${respTxId})`));
+      buffer = Buffer.concat([buffer, data]);
+      while (!isDone && buffer.length >= 6) {
+        const mbapLen = buffer.readUInt16BE(4);
+        if (mbapLen < 2 || mbapLen > 260) {
+          return fail(new Error(`Modbus MBAP longitud invàlida (${mbapLen})`));
         }
-        const funcCode = total.readUInt8(7);
-        if ((funcCode & 0x80) !== 0) {
-          return fail(new Error(`Modbus Exception (codi ${total.readUInt8(8)})`));
+        const frameLen = 6 + mbapLen;
+        if (buffer.length < frameLen) {
+          break;
         }
-        if (funcCode !== 3) {
-          return fail(new Error(`Modbus Function Code inesperat (${funcCode})`));
-        }
+        const frame = buffer.slice(0, frameLen);
+        buffer = buffer.slice(frameLen);
+
+        const respTxId = frame.readUInt16BE(0);
+        const funcCode = frame.readUInt8(7);
         const expectedBytes = regCount * 2;
-        const byteCount = total.readUInt8(8);
-        if (byteCount !== expectedBytes) {
-          return fail(new Error(`Modbus byteCount inesperat (esperat ${expectedBytes}, rebut ${byteCount})`));
-        }
-        if (total.length >= 9 + byteCount) {
-          if (!isDone) {
-            isDone = true;
-            clearTimeout(timer);
-            socket.end();
-            const pdu = total.slice(9, 9 + byteCount);
-            resolve(pdu);
+
+        if (respTxId === txId) {
+          if ((funcCode & 0x80) !== 0) {
+            return fail(new Error(`Modbus Exception (codi ${frame.length >= 9 ? frame.readUInt8(8) : '?'})`));
           }
+          if (funcCode !== 3) {
+            return fail(new Error(`Modbus Function Code inesperat (${funcCode})`));
+          }
+          if (frame.length < 9) {
+            return fail(new Error('Modbus frame massa curt'));
+          }
+          const byteCount = frame.readUInt8(8);
+          if (byteCount !== expectedBytes || frame.length < 9 + byteCount) {
+            return fail(new Error(`Modbus byteCount inesperat (esperat ${expectedBytes}, rebut ${byteCount})`));
+          }
+          return succeed(frame.slice(9, 9 + byteCount));
+        }
+
+        // Trama d'una petició anterior: no tanquem el socket per evitar quedar 1 trama enrere
+        lastUnexpectedTxId = respTxId;
+        if (funcCode === 3 && frame.length >= 9) {
+          const byteCount = frame.readUInt8(8);
+          if (byteCount === expectedBytes && frame.length >= 9 + byteCount && matchesRecentModbusRequest(respTxId, startAddr, regCount)) {
+            fallbackPdu = frame.slice(9, 9 + byteCount);
+            fallbackTxId = respTxId;
+          }
+        }
+        if (!drainTimer) {
+          drainTimer = setTimeout(() => {
+            if (fallbackPdu) {
+              console.warn(`⚠️ [Modbus] Resposta desfasada 1 trama recuperada a ${startAddr} (txId=${fallbackTxId}, esperat=${txId}).`);
+              return succeed(fallbackPdu);
+            }
+            fail(new Error(`Modbus txId no coincideix (esperat ${txId}, rebut ${lastUnexpectedTxId})`));
+          }, 800);
         }
       }
     });
@@ -561,9 +636,11 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
 
     socket.on('close', () => {
       if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        reject(new Error('Modbus socket tancat prematurament'));
+        if (fallbackPdu) {
+          console.warn(`⚠️ [Modbus] Resposta desfasada 1 trama recuperada al tancar a ${startAddr} (txId=${fallbackTxId}, esperat=${txId}).`);
+          return succeed(fallbackPdu);
+        }
+        fail(new Error('Modbus socket tancat prematurament'));
       }
     });
   });
@@ -571,7 +648,7 @@ function readModbusRegisters(ip, port, unitId, startAddr, regCount, timeoutMs = 
 
 const isValidSunSpecSf = (sf) => Number.isInteger(sf) && sf >= -10 && sf <= 10;
 
-async function readSunSpecBlock(startAddr, regCount, expectedModelIds, maxAttempts = 3) {
+async function readSunSpecBlock(startAddr, regCount, expectedModelIds, maxAttempts = 4) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const pdu = await readModbusRegisters(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT_ID, startAddr, regCount);
@@ -594,33 +671,49 @@ async function readSunSpecBlock(startAddr, regCount, expectedModelIds, maxAttemp
 async function fetchSolarEdgeDataModbus() {
   // Model SunSpec 101/103 (Inversor SolarEdge): registre 40069, 40 registres
   const inv = await readSunSpecBlock(40069, 40, [101, 103]);
+  const status = inv.readUInt16BE(38 * 2);
+  const isSleepingOrOff = status === 0 || status === 1 || status === 2 || status === 8;
+
   const pvRaw = inv.readInt16BE(14 * 2);
   const pvSf = inv.readInt16BE(15 * 2);
-  if (pvRaw === -32768 || !isValidSunSpecSf(pvSf)) {
-    throw new Error(`Lectura PV invàlida (raw=${pvRaw}, sf=${pvSf})`);
-  }
-  const pvWatts = Math.max(0, pvRaw * Math.pow(10, pvSf));
-  if (!Number.isFinite(pvWatts) || pvWatts > 50000) {
-    throw new Error(`Potència PV fora de rang (${pvWatts} W)`);
+  let pvWatts = 0;
+  if ((pvRaw === -32768 || pvSf === -32768) && isSleepingOrOff) {
+    pvWatts = 0;
+  } else {
+    if (pvRaw === -32768 || !isValidSunSpecSf(pvSf)) {
+      throw new Error(`Lectura PV invàlida (raw=${pvRaw}, sf=${pvSf})`);
+    }
+    pvWatts = Math.max(0, pvRaw * Math.pow(10, pvSf));
+    if (!Number.isFinite(pvWatts) || pvWatts > 50000) {
+      throw new Error(`Potència PV fora de rang (${pvWatts} W)`);
+    }
   }
 
   const lifeRaw = inv.readUInt32BE(24 * 2);
   const lifeSf = inv.readInt16BE(26 * 2);
-  if (!isValidSunSpecSf(lifeSf)) {
-    throw new Error(`Factor d'escala energia acumulada invàlid (sf=${lifeSf})`);
+  let lifetimeKwh;
+  if ((lifeRaw === 0xFFFFFFFF || lifeSf === -32768) && state.lastLifetimeKwh > 0) {
+    lifetimeKwh = state.lastLifetimeKwh;
+  } else {
+    if (!isValidSunSpecSf(lifeSf)) {
+      throw new Error(`Factor d'escala energia acumulada invàlid (sf=${lifeSf})`);
+    }
+    lifetimeKwh = (lifeRaw * Math.pow(10, lifeSf)) / 1000;
+    if (!Number.isFinite(lifetimeKwh) || lifetimeKwh < 0) {
+      throw new Error(`Energia acumulada invàlida (${lifetimeKwh} kWh)`);
+    }
   }
-  const lifetimeKwh = (lifeRaw * Math.pow(10, lifeSf)) / 1000;
-  if (!Number.isFinite(lifetimeKwh) || lifetimeKwh < 0) {
-    throw new Error(`Energia acumulada invàlida (${lifetimeKwh} kWh)`);
-  }
-  const status = inv.readUInt16BE(38 * 2);
 
+  const prevLifetimeKwh = state.lastLifetimeKwh || 0;
   state.lastLifetimeKwh = lifetimeKwh;
   if (!state.midnightLifetimeKwh || state.midnightLifetimeKwh <= 0) {
     state.midnightLifetimeKwh = Math.max(0, lifetimeKwh - (state.energyTodayKwh || 0));
   }
   const energyTodayKwh = Math.max(0, lifetimeKwh - state.midnightLifetimeKwh);
   state.energyTodayKwh = Math.round(energyTodayKwh * 1000) / 1000;
+  if (Math.abs(lifetimeKwh - prevLifetimeKwh) >= 0.001) {
+    saveMemory();
+  }
 
   // Pausa de 250ms abans de consultar el comptador (l'inversor només accepta 1 connexió Modbus concurrent)
   await new Promise(r => setTimeout(r, 250));
@@ -777,6 +870,9 @@ function checkDayRollover() {
     state.liveMessageId = null;
     state.summarySentDate = null;
     state.currentConsumptionTierIndex = -1;
+    if (state.lastAlertMessageId) {
+      queueAlertForDeletion(state.lastAlertMessageId);
+    }
     state.lastAlertMessageId = null;
     state.pvMax = 0;
     state.pvMaxTime = '--:--';
@@ -802,11 +898,71 @@ function checkDayRollover() {
 // ------------------------------------------------------------------------------
 // Enviament i Gestió d'Alertes de Consum Alt (Auto-esborrat en resoldre/escalar)
 // ------------------------------------------------------------------------------
+function isPermanentTelegramDeleteError(err) {
+  const msg = (err?.message || '').toLowerCase();
+  return (
+    msg.includes('message to delete not found') ||
+    msg.includes("message can't be deleted") ||
+    msg.includes('message_id_invalid') ||
+    msg.includes('400 bad request')
+  );
+}
+
+function isPermanentTelegramEditError(err) {
+  const msg = (err?.message || '').toLowerCase();
+  if (msg.includes('message is not modified')) return false;
+  return (
+    msg.includes('message to edit not found') ||
+    msg.includes("message can't be edited") ||
+    msg.includes('message_id_invalid') ||
+    msg.includes('400 bad request')
+  );
+}
+
+function queueAlertForDeletion(msgId) {
+  if (!Number.isInteger(msgId) || msgId <= 0) return;
+  if (!Array.isArray(state.pendingDeleteAlertIds)) {
+    state.pendingDeleteAlertIds = [];
+  }
+  if (!state.pendingDeleteAlertIds.includes(msgId)) {
+    state.pendingDeleteAlertIds.push(msgId);
+  }
+}
+
+async function flushPendingAlertDeletes() {
+  if (!Array.isArray(state.pendingDeleteAlertIds) || state.pendingDeleteAlertIds.length === 0) return;
+  let changed = false;
+  const snapshot = [...state.pendingDeleteAlertIds];
+  for (const msgId of snapshot) {
+    try {
+      await bot.deleteMessage(CHAT_ID, msgId);
+      state.pendingDeleteAlertIds = state.pendingDeleteAlertIds.filter((id) => id !== msgId);
+      console.log(`🗑️ [ALERTA] Missatge d'alerta #${msgId} esborrat.`);
+      changed = true;
+    } catch (err) {
+      if (isPermanentTelegramDeleteError(err)) {
+        state.pendingDeleteAlertIds = state.pendingDeleteAlertIds.filter((id) => id !== msgId);
+        console.log(`ℹ️ [ALERTA] Alerta #${msgId} ja no existeix o no es pot esborrar (${err.message}).`);
+        changed = true;
+      } else {
+        console.warn(`⚠️ [ALERTA] Error temporal esborrant alerta #${msgId} (${err.message}). Es reintentarà al proper cicle.`);
+      }
+    }
+  }
+  if (changed) {
+    saveMemory();
+  }
+}
+
 async function sendConsumptionAlert(text) {
   const opts = { parse_mode: 'Markdown' };
   if (TELEGRAM_TOPIC_ID) opts.message_thread_id = TELEGRAM_TOPIC_ID;
   try {
-    return await bot.sendMessage(CHAT_ID, text, opts);
+    const sent = await bot.sendMessage(CHAT_ID, text, opts);
+    if (sent && sent.message_id) {
+      console.log(`🚨 [ALERTA] Missatge d'alerta #${sent.message_id} enviat.`);
+    }
+    return sent;
   } catch (err) {
     console.error("Error enviant alerta:", err.message);
     return null;
@@ -815,18 +971,17 @@ async function sendConsumptionAlert(text) {
 
 async function deleteLastAlert() {
   if (state.lastAlertMessageId) {
-    try {
-      await bot.deleteMessage(CHAT_ID, state.lastAlertMessageId);
-      console.log(`🗑️ [ALERTA] Missatge d'alerta #${state.lastAlertMessageId} esborrat.`);
-    } catch (err) {
-      // Ignorar si ja l'havia esborrat l'usuari manualment
-    }
+    queueAlertForDeletion(state.lastAlertMessageId);
     state.lastAlertMessageId = null;
     saveMemory();
   }
+  await flushPendingAlertDeletes();
 }
 
 async function checkConsumptionAlerts(pvKw, loadKw) {
+  // Reintentar sempre esborrats d'alertes pendents (encara que sigui fora d'horari actiu)
+  await flushPendingAlertDeletes();
+
   // Només actiu durant la finestra de monitoratge (07:00 a 21:00)
   if (!isMonitoringActive()) return;
 
@@ -837,7 +992,11 @@ async function checkConsumptionAlerts(pvKw, loadKw) {
 
   // Si el consum torna a estar per sota de 500W (resolt)
   if (deficitW < 500) {
-    if (state.currentConsumptionTierIndex !== undefined && state.currentConsumptionTierIndex >= 0) {
+    if (
+      (state.currentConsumptionTierIndex !== undefined && state.currentConsumptionTierIndex >= 0) ||
+      state.lastAlertMessageId ||
+      (state.pendingDeleteAlertIds && state.pendingDeleteAlertIds.length > 0)
+    ) {
       // Esborrem l'alerta de missatge anterior perquè ja està resolta
       await deleteLastAlert();
       state.currentConsumptionTierIndex = -1;
@@ -871,8 +1030,8 @@ async function checkConsumptionAlerts(pvKw, loadKw) {
     );
     if (sent && sent.message_id) {
       state.lastAlertMessageId = sent.message_id;
+      state.currentConsumptionTierIndex = tierIndex;
     }
-    state.currentConsumptionTierIndex = tierIndex;
     saveMemory();
   } else if (tierIndex < prevIndex) {
     // Si ha baixat d'esglaó però encara > 500W, editem el missatge existent sense generar noves notificacions sonores
@@ -888,21 +1047,32 @@ async function checkConsumptionAlerts(pvKw, loadKw) {
           message_id: state.lastAlertMessageId,
           parse_mode: 'Markdown'
         });
+        state.currentConsumptionTierIndex = tierIndex;
+        saveMemory();
       } catch (err) {
-        await deleteLastAlert();
-        const sent = await sendConsumptionAlert(text);
-        if (sent && sent.message_id) {
-          state.lastAlertMessageId = sent.message_id;
+        if ((err.message || '').toLowerCase().includes('message is not modified')) {
+          state.currentConsumptionTierIndex = tierIndex;
+          saveMemory();
+        } else if (isPermanentTelegramEditError(err)) {
+          await deleteLastAlert();
+          const sent = await sendConsumptionAlert(text);
+          if (sent && sent.message_id) {
+            state.lastAlertMessageId = sent.message_id;
+            state.currentConsumptionTierIndex = tierIndex;
+          }
+          saveMemory();
+        } else {
+          console.warn(`⚠️ [ALERTA] Error temporal editant alerta #${state.lastAlertMessageId} (${err.message}). Es manté i es reintentarà al proper cicle.`);
         }
       }
     } else {
       const sent = await sendConsumptionAlert(text);
       if (sent && sent.message_id) {
         state.lastAlertMessageId = sent.message_id;
+        state.currentConsumptionTierIndex = tierIndex;
       }
+      saveMemory();
     }
-    state.currentConsumptionTierIndex = tierIndex;
-    saveMemory();
   }
 }
 
@@ -967,6 +1137,7 @@ function formatLiveDashboard(pvKw, loadKw, gridKw, cumulusData, energyToday, sou
 async function updateLiveDashboard(forceNew = false) {
   try {
     checkDayRollover();
+    await flushPendingAlertDeletes();
 
     const flow = await fetchSolarEdgeData();
     if (!flow) return;
