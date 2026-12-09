@@ -362,10 +362,7 @@ function loadMemory() {
         if (state.loadMax === 0) state.loadMaxTime = '--:--';
         if (state.gridExportMax === 0) state.gridExportMaxTime = '--:--';
         if (state.gridImportMax === 0) state.gridImportMaxTime = '--:--';
-        if (state.dailyMax && !state.pvMax) {
-          state.pvMax = Math.round(state.dailyMax * 1000);
-          if (!state.pvMaxTime || state.pvMaxTime === '--:--') state.pvMaxTime = '14:15';
-        }
+        delete state.dailyMax;
       } else {
         state.date = today;
         const leftoverPending = sanitizeIdList(data.pendingDeleteAlertIds);
