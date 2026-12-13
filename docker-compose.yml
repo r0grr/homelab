@@ -372,22 +372,10 @@ services:
       WATCHTOWER_NO_STARTUP_MESSAGE: "true"
       WATCHTOWER_SCHEDULE: "0 0 4 * * *"
       WATCHTOWER_NOTIFICATIONS: shoutrrr
-      WATCHTOWER_NOTIFICATION_URL: "telegram://${TELEGRAM_BOT_TOKEN}@telegram?chats=${TELEGRAM_UPDATES_CHAT_ID}:${TELEGRAM_UPDATES_TOPIC_ID}"
+      WATCHTOWER_NOTIFICATION_URL: "logger://"
+      WATCHTOWER_NOTIFICATION_LOG_STDOUT: "true"
       WATCHTOWER_NOTIFICATION_REPORT: "true"
-      WATCHTOWER_NOTIFICATION_TEMPLATE: >-
-        {{if .Report}}{{with .Report}}{{if (or .Updated .Failed .Stale)}}📦 ACTUALITZACIONS DOCKER
-        ━━━━━━━━━━━━━━
-        📊 Estat: {{len .Scanned}} escanejats | {{len .Updated}} actualitzats | {{len .Stale}} pendents{{if .Updated}}
-
-        ✅ Actualitzats:{{range .Updated}}
-        • {{.Name}} ({{.CurrentImageID.ShortID}} ➔ {{.LatestImageID.ShortID}}){{end}}{{end}}{{if .Stale}}
-
-        🛡️ Pendents (crítics - monitor-only):{{range .Stale}}
-        • {{.Name}} ({{.CurrentImageID.ShortID}} ➔ {{.LatestImageID.ShortID}}){{end}}{{end}}{{if .Failed}}
-
-        ⚠️ Errors:{{range .Failed}}
-        • {{.Name}}: {{.Message}}{{end}}{{end}}
-        ━━━━━━━━━━━━━━{{end}}{{end}}{{end}}
+      WATCHTOWER_NOTIFICATION_TEMPLATE: '{{if .Report}}{{with .Report}}WT_REPORT_JSON:{"scanned":{{len .Scanned}},"updated":[{{range $$i,$$c := .Updated}}{{if $$i}},{{end}}{"name":{{printf "%q" $$c.Name}},"cur":{{printf "%q" $$c.CurrentImageID.ShortID}},"lat":{{printf "%q" $$c.LatestImageID.ShortID}}}{{end}}],"stale":[{{range $$i,$$c := .Stale}}{{if $$i}},{{end}}{"name":{{printf "%q" $$c.Name}},"cur":{{printf "%q" $$c.CurrentImageID.ShortID}},"lat":{{printf "%q" $$c.LatestImageID.ShortID}}}{{end}}],"failed":[{{range $$i,$$c := .Failed}}{{if $$i}},{{end}}{"name":{{printf "%q" $$c.Name}},"msg":{{printf "%q" $$c.Message}}}{{end}}]}{{end}}{{end}}'
     networks:
       - homelab-net
 
