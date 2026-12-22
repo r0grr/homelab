@@ -214,7 +214,7 @@ The station stack processes real-time telemetry from a **Davis Vantage Pro2 Plus
 The homelab runs automated daemons and scheduled cron tasks to guarantee 24/7 high availability and data resilience:
 
 - **Automated Nightly Backups (`homelab-backup`):**
-  Executed every morning at **04:00 AM** via `/mnt/backups/scripts/backup_daily.sh` (or `/opt/servidor/backup.sh`). Creates atomic snapshots of:
+  Executed every morning at **04:00 AM** via `/mnt/backups/scripts/backup_daily.sh`. Creates atomic snapshots of:
   - Home Assistant configurations (`/opt/servidor/homeassistant/config`)
   - Cumulus MX persistent records (`/opt/servidor/cumulusmx/data`)
   - Mosquitto MQTT persistence state (`/opt/servidor/mosquitto/data`)
