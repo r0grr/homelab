@@ -143,6 +143,8 @@ services:
     networks:
       - homelab-net
       - web-net
+    profiles:
+      - solar-web
 
   # ============================================================================
   # 6. WEB TERMINAL & SSH (Mòdul de Terminal Web per a Home Assistant)
