@@ -79,7 +79,6 @@ services:
       - /etc/localtime:/etc/localtime:ro
     networks:
       - homelab-net
-      - web-net
 
   # ============================================================================
   # 4. SOLAREDGE BOT & TELEMETRÍA SOLAR (Microservicio Unificado)
@@ -227,7 +226,8 @@ services:
     depends_on:
       - cumulusmx
     networks:
-      - web-net
+      web-net:
+        ipv4_address: 172.21.0.10
 
   # ============================================================================
   # 9. FILE BROWSER (Gestor de Fitxers Web per a Home Assistant)
