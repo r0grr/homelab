@@ -194,7 +194,7 @@ services:
     container_name: weather34
     restart: unless-stopped
     ports:
-      - "8090:80"
+      - "${TAILSCALE_IP:-127.0.0.1}:8090:80"
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "com.centurylinklabs.watchtower.monitor-only=true"
