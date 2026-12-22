@@ -4,19 +4,6 @@ ini_set('display_error',true);
 ## adapted for HWS-template
 $scrpt_vrsn_dt  = 'azimuth.php|00|2019-01-10|';  # first version in this template, only very small changes, commented echo, used lat lon tz from template
 #
-if (isset($_REQUEST['sce']) && strtolower($_REQUEST['sce']) == 'view' ) {
-   $filenameReal = __FILE__;    #               display source of script if requested so
-   $download_size = filesize($filenameReal);
-   header('Pragma: public');
-   header('Cache-Control: private');
-   header('Cache-Control: no-cache, must-revalidate');
-   header("Content-type: text/plain");
-   header("Accept-Ranges: bytes");
-   header("Content-Length: $download_size");
-   header('Connection: close');
-   readfile($filenameReal);
-   exit;}
-#
 if (!isset ($stck_lst)) {$stck_lst = '';}
 $stck_lst      .= basename(__FILE__).' ('.__LINE__.') version =>'.$scrpt_vrsn_dt.PHP_EOL;       // save list of loaded scrips;
 #

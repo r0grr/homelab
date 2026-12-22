@@ -7,19 +7,6 @@ $scrpt_vrsn_dt  = 'sun3.php|00|2019-01-24|';  # first version
 # back-adapted for Cumulus CU-HWS as sun3.php by Ken True - 13-Jan-2019
 # 24-Jan-2019 - fixed sun position filled circle for all browsers - ktrue
 # 
-if (isset($_REQUEST['sce']) && strtolower($_REQUEST['sce']) == 'view' ) {
-   $filenameReal = __FILE__;    #               display source of script if requested so
-   $download_size = filesize($filenameReal);
-   header('Pragma: public');
-   header('Cache-Control: private');
-   header('Cache-Control: no-cache, must-revalidate');
-   header("Content-type: text/plain");
-   header("Accept-Ranges: bytes");
-   header("Content-Length: $download_size");
-   header('Connection: close');
-   readfile($filenameReal);
-   exit;}
-#
 if (!isset ($stck_lst)) {$stck_lst = '';}
 $stck_lst      .= basename(__FILE__).' ('.__LINE__.') version =>'.$scrpt_vrsn_dt.PHP_EOL;       // save list of loaded scrips;
 #
