@@ -11,17 +11,9 @@ views:
               # 🛡️ Vaultwarden (Bitwarden)
               Caixa forta de contrasenyes autohostada i segura. Requereix accés per HTTPS (port 8443) per al funcionament de SubtleCrypto del navegador.
 
-          - type: horizontal-stack
-            cards:
-              - type: button
-                name: Obrir Bitwarden (LAN)
-                icon: mdi:lan-connect
-                tap_action:
-                  action: url
-                  url_path: "https://192.168.2.200:8443"
-              - type: button
-                name: Obrir Bitwarden (Tailscale)
-                icon: mdi:shield-link-variant
-                tap_action:
-                  action: url
-                  url_path: "https://100.122.161.66:8443"
+          - type: button
+            name: Obrir Bitwarden (Tailscale)
+            icon: mdi:shield-link-variant
+            tap_action:
+              action: url
+              url_path: "https://100.122.161.66:8443"

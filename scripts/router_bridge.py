@@ -1,6 +1,26 @@
 import asyncio
+import os
 import signal
 import sys
+
+
+def get_bind_ip():
+    ip = os.environ.get('TAILSCALE_IP', '').strip()
+    if ip:
+        return ip
+    env_path = '/opt/servidor/.env'
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('TAILSCALE_IP='):
+                        val = line.split('=', 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            return val
+        except OSError:
+            pass
+    return '127.0.0.1'
 
 async def pipe(reader, writer):
     try:
@@ -34,12 +54,13 @@ def make_handler(target_ip, target_port):
     return handle
 
 async def main():
-    server1 = await asyncio.start_server(make_handler('192.168.2.1', 80), '0.0.0.0', 8081)
-    server2 = await asyncio.start_server(make_handler('192.168.1.1', 80), '0.0.0.0', 8082)
-    server3 = await asyncio.start_server(make_handler('192.168.2.194', 80), '0.0.0.0', 8083)
-    print("Router ASUS Principal bridge: 0.0.0.0:8081 -> 192.168.2.1:80", flush=True)
-    print("Router Vera Huawei bridge: 0.0.0.0:8082 -> 192.168.1.1:80", flush=True)
-    print("Node AiMesh ASUS bridge: 0.0.0.0:8083 -> 192.168.2.194:80", flush=True)
+    bind_ip = get_bind_ip()
+    server1 = await asyncio.start_server(make_handler('192.168.2.1', 80), bind_ip, 8081)
+    server2 = await asyncio.start_server(make_handler('192.168.1.1', 80), bind_ip, 8082)
+    server3 = await asyncio.start_server(make_handler('192.168.2.194', 80), bind_ip, 8083)
+    print(f"Router ASUS Principal bridge: {bind_ip}:8081 -> 192.168.2.1:80", flush=True)
+    print(f"Router Vera Huawei bridge: {bind_ip}:8082 -> 192.168.1.1:80", flush=True)
+    print(f"Node AiMesh ASUS bridge: {bind_ip}:8083 -> 192.168.2.194:80", flush=True)
     async with server1, server2, server3:
         await asyncio.gather(server1.serve_forever(), server2.serve_forever(), server3.serve_forever())
 
