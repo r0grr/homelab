@@ -34,9 +34,9 @@ http://tempscat.com, http://www.tempscat.com, tempscat.com, www.tempscat.com {
     }
     respond @disallowed_methods "Mètode no permès" 405
 
-    # Bloqueig de seguretat: fitxers de configuració i claus des d'Internet
+    # Bloqueig de seguretat: fitxers de configuració, diagnòstic, instal·lació i claus des d'Internet
     @blocked {
-        path /easyweathersetup.php* /settings.php* /settings1.php*
+        path /easyweathersetup.php* /settings.php* /settings1.php* /initial-settings1.php* /diags.php* /createdb.php*
     }
     respond @blocked "Accés prohibit" 403
 
