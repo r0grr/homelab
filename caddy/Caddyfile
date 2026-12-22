@@ -2,6 +2,10 @@
 # CADDY WEBSERVER & REVERSE PROXY
 # TempsCat & MeteoSallent (Weather34)
 # ==============================================================================
+{
+    # Evita redireccions automàtiques de port 80 cap al bloc catch-all :8443 (Vaultwarden)
+    auto_https disable_redirects
+}
 
 # ==============================================================================
 # REDIRECCIÓ OFICIAL: meteosallent.com -> tempscat.com
@@ -56,11 +60,16 @@ http://tempscat.com, http://www.tempscat.com, tempscat.com, www.tempscat.com {
     }
     abort @scanners
 
-    # Eliminació de capçaleres per seguretat (ocultar programari, proxy i versió)
+    # Eliminació de capçaleres per seguretat i capçaleres de protecció HTTP
     header {
         -Server
         -Via
         -X-Powered-By
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
     }
 
     # Redireccions d'enllaços externs heretats (Legacy VWS / Meteoclimatic)
@@ -83,22 +92,38 @@ http://tempscat.com, http://www.tempscat.com, tempscat.com, www.tempscat.com {
 }
 
 # ==============================================================================
-# BLOQUEIG TOTAL DYNDNS (sallent.dyndns.org)
+# BLOQUEIG TOTAL DYNDNS I PETICIONS PER IP / DOMINIS DESCONEGUTS
+# Evita que peticions HTTP a la IP pública redirigeixin al port :8443 (Vaultwarden)
 # ==============================================================================
 http://sallent.dyndns.org, sallent.dyndns.org {
     abort
 }
 
+:80 {
+    abort
+}
+
 # ==============================================================================
-# PANELL PRIVAT D'ANALÍTICA WEB GOACCESS (Intern: LAN / Tailscale)
+# PANELL PRIVAT D'ANALÍTICA WEB GOACCESS (Només VPN Tailscale)
 # ==============================================================================
 :7880 {
+    @not_tailscale {
+        not remote_ip 100.64.0.0/10 127.0.0.1 ::1 172.20.0.1
+    }
+    abort @not_tailscale
     root * /srv/goaccess
     file_server
 }
 
+# ==============================================================================
+# VAULTWARDEN HTTPS (Només VPN Tailscale)
+# ==============================================================================
 :8443 {
     tls /etc/caddy/certs/vaultwarden.crt /etc/caddy/certs/vaultwarden.key
+    @not_tailscale {
+        not remote_ip 100.64.0.0/10 127.0.0.1 ::1 172.20.0.1
+    }
+    abort @not_tailscale
     @deny_dyndns {
         header Host *sallent.dyndns*
     }

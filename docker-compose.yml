@@ -31,7 +31,7 @@ services:
     container_name: mosquitto
     restart: unless-stopped
     ports:
-      - "1883:1883"
+      - "127.0.0.1:1883:1883"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -52,7 +52,7 @@ services:
     container_name: cumulusmx
     restart: unless-stopped
     ports:
-      - "8998:8998"
+      - "${TAILSCALE_IP:-127.0.0.1}:8998:8998"
     devices:
       - /dev/ttyS0:/dev/ttyS0
       - /dev/ttyS1:/dev/ttyS1
@@ -127,7 +127,7 @@ services:
     container_name: solaredge-dashboard
     restart: unless-stopped
     ports:
-      - "5173:5173"
+      - "${TAILSCALE_IP:-127.0.0.1}:5173:5173"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -154,7 +154,7 @@ services:
     container_name: web-terminal
     restart: unless-stopped
     ports:
-      - "7681:7681"
+      - "${TAILSCALE_IP:-127.0.0.1}:7681:7681"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -236,7 +236,7 @@ services:
     container_name: filebrowser
     restart: unless-stopped
     ports:
-      - "8085:80"
+      - "${TAILSCALE_IP:-127.0.0.1}:8085:80"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -244,7 +244,7 @@ services:
       - "com.centurylinklabs.watchtower.enable=true"
     volumes:
       - /opt/servidor:/srv/servidor
-      - /mnt/backups:/srv/disc_copies_sata
+      - /mnt/backups:/srv/disc_copies_sata:ro
       - ${HOST_USER_HOME:-/home/user}:/srv/home_user
       - /opt/servidor/filebrowser/data:/database
     networks:
@@ -260,8 +260,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
-      - "7880:7880"
-      - "8443:8443"
+      - "${TAILSCALE_IP:-127.0.0.1}:7880:7880"
+      - "${TAILSCALE_IP:-127.0.0.1}:8443:8443"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -305,7 +305,7 @@ services:
       - /opt/servidor/goaccess/report:/srv/goaccess
       - /opt/servidor/goaccess/data:/srv/goaccess/data
     ports:
-      - "7890:7890"
+      - "${TAILSCALE_IP:-127.0.0.1}:7890:7890"
     networks:
       - homelab-net
 
@@ -317,7 +317,7 @@ services:
     container_name: vaultwarden
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "${TAILSCALE_IP:-127.0.0.1}:8080:80"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -326,8 +326,7 @@ services:
     environment:
       - TZ=${TZ:-Europe/Madrid}
       - WEBSOCKET_ENABLED=true
-      - SIGNUPS_ALLOWED=true
-      - ALLOWED_IFRAME_ANCESTORS=*
+      - SIGNUPS_ALLOWED=false
     volumes:
       - /opt/servidor/vaultwarden/data:/data
     networks:
@@ -341,7 +340,7 @@ services:
     container_name: uptime-kuma
     restart: unless-stopped
     ports:
-      - "3001:3001"
+      - "${TAILSCALE_IP:-127.0.0.1}:3001:3001"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -349,7 +348,6 @@ services:
       - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - TZ=${TZ:-Europe/Madrid}
-      - UPTIME_KUMA_DISABLE_FRAME_SAMEORIGIN=1
     volumes:
       - /opt/servidor/uptime-kuma/data:/app/data
     networks:

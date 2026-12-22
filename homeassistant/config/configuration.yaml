@@ -9,7 +9,6 @@ frontend:
 
 # Dashboards en el menú lateral de Home Assistant
 lovelace:
-  mode: storage
   dashboards:
     system-ui:
       mode: yaml
