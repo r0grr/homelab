@@ -8,16 +8,17 @@
 }
 
 # ==============================================================================
-# REDIRECCIÓ OFICIAL: meteosallent.com -> tempscat.com
+# REDIRECCIÓ OFICIAL: www.meteosallent.{com,cat} -> www.tempscat.com
+# (Els dominis arrel sense www apunten a 217.76.155.22 amb MX/correu extern)
 # ==============================================================================
-http://meteosallent.com, http://www.meteosallent.com, meteosallent.com, www.meteosallent.com {
+http://www.meteosallent.com, www.meteosallent.com, http://www.meteosallent.cat, www.meteosallent.cat {
     redir https://www.tempscat.com{uri} 301
 }
 
 # ==============================================================================
 # DOMINI PÚBLIC OFICIAL TEMPSCAT
 # ==============================================================================
-http://tempscat.com, http://www.tempscat.com, tempscat.com, www.tempscat.com {
+http://www.tempscat.com, www.tempscat.com {
     log {
         output file /var/log/caddy/access.log {
             roll_size 10mb
