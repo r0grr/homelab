@@ -1197,7 +1197,6 @@ function formatLiveDashboard(pvKw, loadKw, gridKw, cumulusData, energyToday, sou
   const daylightWindow = getDaylightWindow();
   const sky = getSkyCondition(cumulusData.SolarRad, cumulusData.CurrentSolarMax, daylightWindow.sunriseStr, daylightWindow.sunsetStr);
   const timeStr = new Date().toLocaleTimeString('ca-ES', { hour: '2-digit', minute: '2-digit' });
-  const sourceLabel = source === 'modbus' ? 'Modbus TCP Local ⚡' : 'SolarEdge Cloud ☁️';
 
   const liveTable = buildRichHtmlTable(
     '⚡ Potència en Directe',
@@ -1250,7 +1249,7 @@ function formatLiveDashboard(pvKw, loadKw, gridKw, cumulusData, energyToday, sou
     liveTable,
     todayTable,
     meteoTable,
-    `<footer>🔄 Actualitzat a les ${escapeHtml(timeStr)} (${escapeHtml(sourceLabel)})</footer>`
+    `<footer>🔄 Actualitzat a les ${escapeHtml(timeStr)}</footer>`
   ].join('\n');
 }
 
@@ -1511,8 +1510,6 @@ async function sendEstatMessage(chatId, threadId) {
     
     publishSolarToMqtt(pv, load, grid, energyToday);
 
-    const sourceLabel = data.source === 'modbus' ? 'Modbus TCP Local ⚡' : 'SolarEdge Cloud ☁️';
-
     let text = `☀️ *Estat actual de les plaques:*\n\n`;
     text += `⚡ Generació solar: *${pv.toFixed(0)} W*\n`;
     text += `🏠 Consum casa: *${load.toFixed(0)} W*\n`;
@@ -1520,7 +1517,7 @@ async function sendEstatMessage(chatId, threadId) {
     if (energyToday !== undefined && energyToday !== null) {
       text += `📊 Energia generada avui: *${Number(energyToday).toFixed(2)} kWh*\n`;
     }
-    text += `\n🕒 _Hora: ${new Date().toLocaleTimeString('ca-ES')} (${sourceLabel})_`;
+    text += `\n🕒 _Hora: ${new Date().toLocaleTimeString('ca-ES')}_`;
     
     const opts = { parse_mode: 'Markdown', ...actionButtons };
     if (threadId) opts.message_thread_id = threadId;
