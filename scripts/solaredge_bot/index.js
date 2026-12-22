@@ -2,6 +2,7 @@ require('dotenv').config();
 const TelegramBot = require('node-telegram-bot-api').default || require('node-telegram-bot-api');
 const axios = require('axios');
 const fs = require('fs');
+const https = require('https');
 const mqtt = require('mqtt');
 const net = require('net');
 
@@ -906,13 +907,14 @@ function isPermanentTelegramDeleteError(err) {
 }
 
 function isPermanentTelegramEditError(err) {
-  const msg = (err?.message || '').toLowerCase();
-  if (msg.includes('message is not modified')) return false;
+  if (err?.isNetworkError) return false;
+  const msg = (err?.telegramDescription || err?.message || '').toLowerCase();
+  if (!msg || msg.includes('message is not modified')) return false;
   return (
     msg.includes('message to edit not found') ||
     msg.includes("message can't be edited") ||
     msg.includes('message_id_invalid') ||
-    msg.includes('400 bad request')
+    msg.includes('chat not found')
   );
 }
 
@@ -1124,13 +1126,30 @@ function buildRichHtmlTable(caption, headers, rows) {
   ].join('\n');
 }
 
+// Agent HTTPS IPv4-only sense keep-alive per evitar AggregateError (IPv6 ENETUNREACH a Docker)
+// i sockets keep-alive tancats per Telegram just al cicle de 60s (ECONNRESET)
+const telegramHttpsAgent = new https.Agent({
+  family: 4,
+  keepAlive: false
+});
+
 function extractTelegramError(err, method) {
   const tgDesc = err?.response?.data?.description;
   const status = err?.response?.status;
   if (tgDesc) {
-    return new Error(`Telegram ${method} (${status}): ${tgDesc}`);
+    const wrapped = new Error(`Telegram ${method} (${status}): ${tgDesc}`);
+    wrapped.statusCode = status;
+    wrapped.telegramDescription = tgDesc;
+    return wrapped;
   }
-  return err instanceof Error ? err : new Error(String(err));
+  const nested = Array.isArray(err?.errors)
+    ? err.errors.map((e) => e?.code || e?.message || String(e)).filter(Boolean).join('; ')
+    : '';
+  const detail = [err?.code, err?.message, nested].filter(Boolean).join(' | ') || 'Unknown network error';
+  const wrapped = new Error(`Network ${method} error: ${detail}`);
+  wrapped.isNetworkError = true;
+  wrapped.code = err?.code;
+  return wrapped;
 }
 
 async function sendTelegramRichMessage(chatId, html, threadId = null, replyMarkup = null) {
@@ -1145,7 +1164,7 @@ async function sendTelegramRichMessage(chatId, html, threadId = null, replyMarku
     const response = await axios.post(
       `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendRichMessage`,
       payload,
-      { timeout: 15000 }
+      { httpsAgent: telegramHttpsAgent, timeout: 15000 }
     );
     if (!response.data || !response.data.ok) {
       throw new Error(`Telegram sendRichMessage error: ${JSON.stringify(response.data)}`);
@@ -1168,7 +1187,7 @@ async function editTelegramRichMessage(chatId, messageId, html, replyMarkup = nu
     const response = await axios.post(
       `https://api.telegram.org/bot${TELEGRAM_TOKEN}/editMessageText`,
       payload,
-      { timeout: 15000 }
+      { httpsAgent: telegramHttpsAgent, timeout: 15000 }
     );
     if (!response.data || !response.data.ok) {
       throw new Error(`Telegram editMessageText error: ${JSON.stringify(response.data)}`);
@@ -1314,25 +1333,31 @@ async function updateLiveDashboard(forceNew = false) {
         return;
       } catch (err) {
         const desc = err.message || '';
-        if (desc.includes('message is not modified')) {
+        if (desc.toLowerCase().includes('message is not modified')) {
           return;
         }
 
-        // Si és un error temporal de xarxa o timeout de Telegram (EFATAL, fetch failed, timeout, 429...),
-        // el missatge original encara existeix a Telegram. NO n'hem d'enviar cap de nou per evitar duplicats!
-        const isNetworkError = /EFATAL|fetch failed|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|socket hang up|timeout|network|429/i.test(desc);
-        if (isNetworkError) {
-          console.warn(`⚠️ [LIVE] Error temporal de xarxa en editar el missatge #${state.liveMessageId} (${desc}). Es manté el panell i es reintentarà al proper cicle.`);
+        // Només recreem el panell si Telegram confirma un error permanent d'edició
+        // (p. ex. missatge esborrat manualment o massa antic). Qualsevol error de xarxa,
+        // AggregateError, ECONNRESET, timeout, 429 o 5xx manté el panell viu actual!
+        if (!isPermanentTelegramEditError(err)) {
+          console.warn(`⚠️ [LIVE] Error temporal editant el missatge #${state.liveMessageId} (${desc || 'sense detall'}). Es manté el panell i es reintentarà al proper cicle.`);
           return;
         }
 
-        console.log(`⚠️ [LIVE] Error de Telegram editant missatge #${state.liveMessageId}: ${desc}. Netejant l'antic i creant-ne un de nou...`);
+        const oldLiveId = state.liveMessageId;
+        console.log(`⚠️ [LIVE] Error permanent de Telegram editant missatge #${oldLiveId}: ${desc}. Netejant l'antic i creant-ne un de nou...`);
         try {
-          await bot.deleteMessage(CHAT_ID, state.liveMessageId);
+          await bot.deleteMessage(CHAT_ID, oldLiveId);
+          console.log(`🧹 [LIVE] Panell antic #${oldLiveId} esborrat abans de recrear.`);
         } catch (delErr) {
-          // Ignorar si ja no existia
+          if (!isPermanentTelegramDeleteError(delErr)) {
+            console.warn(`⚠️ [LIVE] Error temporal esborrant panell antic #${oldLiveId} (${delErr.message}). En cua per reintentar.`);
+            queueAlertForDeletion(oldLiveId);
+          }
         }
         state.liveMessageId = null;
+        saveMemory();
       }
     }
 
@@ -1456,16 +1481,20 @@ async function sendDailySummary(daylightWindow) {
       nextSunrise
     });
 
-    await sendTelegramRichMessage(CHAT_ID, richHtml, TELEGRAM_TOPIC_ID);
-    console.log(`📊 [SUMMARY] Resum diari de generació enviat correctament (Rich Message) després de la posta de sol (${daylightWindow?.sunsetStr || 'vespre'}).`);
+    const sentSummary = await sendTelegramRichMessage(CHAT_ID, richHtml, TELEGRAM_TOPIC_ID);
+    console.log(`📊 [SUMMARY] Resum diari de generació enviat correctament (#${sentSummary.message_id}, Rich Message) després de la posta de sol (${daylightWindow?.sunsetStr || 'vespre'}).`);
 
-    // Esborra el panell viu que s'anava actualitzant cada 10 min per deixar el xat net amb només el resum
+    // Esborra el panell viu que s'anava actualitzant cada minut per deixar el xat net amb només el resum
     if (state.liveMessageId) {
+      const oldLiveId = state.liveMessageId;
       try {
-        await bot.deleteMessage(CHAT_ID, state.liveMessageId);
-        console.log(`🧹 [LIVE] Panell viu #${state.liveMessageId} esborrat correctament per deixar el xat net.`);
+        await bot.deleteMessage(CHAT_ID, oldLiveId);
+        console.log(`🧹 [LIVE] Panell viu #${oldLiveId} esborrat correctament per deixar el xat net.`);
       } catch (delErr) {
-        console.warn(`⚠️ [LIVE] No s'ha pogut esborrar el panell viu #${state.liveMessageId}:`, delErr.message);
+        console.warn(`⚠️ [LIVE] No s'ha pogut esborrar el panell viu #${oldLiveId}:`, delErr.message);
+        if (!isPermanentTelegramDeleteError(delErr)) {
+          queueAlertForDeletion(oldLiveId);
+        }
       }
       state.liveMessageId = null;
       saveMemory();
