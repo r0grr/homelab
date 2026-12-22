@@ -1073,18 +1073,125 @@ async function checkConsumptionAlerts(pvKw, loadKw) {
   }
 }
 
+// ------------------------------------------------------------------------------
+// Utilitats Telegram Rich Messages (Bot API 10.1+)
+// ------------------------------------------------------------------------------
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatTableTime(timeStr) {
+  if (!timeStr) return '—';
+  const match = String(timeStr).match(/\d{1,2}:\d{2}/);
+  if (match) {
+    const [h, m] = match[0].split(':');
+    return `${h.padStart(2, '0')}:${m}`;
+  }
+  return '—';
+}
+
+function formatValueWithUnit(value, unit) {
+  // Espai no separable (NBSP) per evitar que la unitat (W, kWh, W/m², h) salti a una línia inferior al mòbil
+  return `${value}\u00A0${unit}`;
+}
+
+function buildRichHtmlTable(caption, headers, rows) {
+  const headerCells = headers
+    .map(([label, align]) => `<th align="${align}">${escapeHtml(label)}</th>`)
+    .join('');
+
+  const bodyRows = rows.map((row) => {
+    const cells = row
+      .map(([content, align, isBold]) => {
+        const safe = escapeHtml(content);
+        const formatted = isBold && content !== '—' ? `<b>${safe}</b>` : safe;
+        return `<td align="${align}">${formatted}</td>`;
+      })
+      .join('');
+    return `<tr>${cells}</tr>`;
+  });
+
+  return [
+    `<table bordered striped compact>`,
+    `<caption><b>${escapeHtml(caption)}</b></caption>`,
+    `<tr>${headerCells}</tr>`,
+    ...bodyRows,
+    `</table>`
+  ].join('\n');
+}
+
+function extractTelegramError(err, method) {
+  const tgDesc = err?.response?.data?.description;
+  const status = err?.response?.status;
+  if (tgDesc) {
+    return new Error(`Telegram ${method} (${status}): ${tgDesc}`);
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+async function sendTelegramRichMessage(chatId, html, threadId = null, replyMarkup = null) {
+  const payload = {
+    chat_id: chatId,
+    rich_message: { html }
+  };
+  if (threadId) payload.message_thread_id = threadId;
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+
+  try {
+    const response = await axios.post(
+      `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendRichMessage`,
+      payload,
+      { timeout: 15000 }
+    );
+    if (!response.data || !response.data.ok) {
+      throw new Error(`Telegram sendRichMessage error: ${JSON.stringify(response.data)}`);
+    }
+    return response.data.result;
+  } catch (err) {
+    throw extractTelegramError(err, 'sendRichMessage');
+  }
+}
+
+async function editTelegramRichMessage(chatId, messageId, html, replyMarkup = null) {
+  const payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    rich_message: { html }
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+
+  try {
+    const response = await axios.post(
+      `https://api.telegram.org/bot${TELEGRAM_TOKEN}/editMessageText`,
+      payload,
+      { timeout: 15000 }
+    );
+    if (!response.data || !response.data.ok) {
+      throw new Error(`Telegram editMessageText error: ${JSON.stringify(response.data)}`);
+    }
+    return response.data.result;
+  } catch (err) {
+    throw extractTelegramError(err, 'editMessageText');
+  }
+}
+
 function formatLiveDashboard(pvKw, loadKw, gridKw, cumulusData, energyToday, source = 'modbus') {
   const pvW = Math.round(pvKw * 1000);
   const loadW = Math.round(loadKw * 1000);
   const gridW = Math.round(gridKw * 1000);
 
-  let gridText = '';
+  let gridPowerStr = formatValueWithUnit(0, 'W');
+  let gridStateStr = '100%\u00A0⚖️';
   if (gridKw < -0.01) {
-    gridText = `*${Math.abs(gridW)} W* (Venent excedent 📉)`;
+    gridPowerStr = formatValueWithUnit(Math.abs(gridW), 'W');
+    gridStateStr = 'Venent\u00A0📉';
   } else if (gridKw > 0.01) {
-    gridText = `*${gridW} W* (Comprant de la xarxa 💸)`;
-  } else {
-    gridText = `*0 W* (Autosuficient 100% ⚖️)`;
+    gridPowerStr = formatValueWithUnit(gridW, 'W');
+    gridStateStr = 'Comprant\u00A0💸';
   }
 
   const daylightWindow = getDaylightWindow();
@@ -1092,40 +1199,59 @@ function formatLiveDashboard(pvKw, loadKw, gridKw, cumulusData, energyToday, sou
   const timeStr = new Date().toLocaleTimeString('ca-ES', { hour: '2-digit', minute: '2-digit' });
   const sourceLabel = source === 'modbus' ? 'Modbus TCP Local ⚡' : 'SolarEdge Cloud ☁️';
 
-  let text = `☀️ *PANELL SOLAR EN DIRECTE*\n`;
-  text += `━━━━━━━━━━━━━━\n`;
-  text += `⚡ *Producció solar:* *${pvW} W* (${pvKw.toFixed(2)} kW)\n`;
-  text += `🏠 *Consum de casa:* *${loadW} W* (${loadKw.toFixed(2)} kW)\n`;
-  text += `🔌 *Xarxa elèctrica:* ${gridText}\n\n`;
+  const liveTable = buildRichHtmlTable(
+    '⚡ Potència en Directe',
+    [['Concepte', 'left'], ['Potència', 'right'], ['Estat', 'center']],
+    [
+      [['⚡ Solar', 'left', false], [formatValueWithUnit(pvW, 'W'), 'right', true], [formatValueWithUnit(pvKw.toFixed(2), 'kW'), 'center', false]],
+      [['🏠 Casa', 'left', false], [formatValueWithUnit(loadW, 'W'), 'right', true], [formatValueWithUnit(loadKw.toFixed(2), 'kW'), 'center', false]],
+      [['🔌 Xarxa', 'left', false], [gridPowerStr, 'right', true], [gridStateStr, 'center', false]]
+    ]
+  );
 
-  text += `📊 *Balanç d'Avui:*\n`;
+  const todayRows = [];
   if (energyToday !== null && energyToday !== undefined) {
-    text += `• Energia generada avui: *${energyToday.toFixed(2)} kWh*\n`;
+    todayRows.push([['Energia', 'left', false], [formatValueWithUnit(Number(energyToday).toFixed(2), 'kWh'), 'right', true], ['—', 'center', false]]);
   }
-  text += `• Pic solar màxim: *${state.pvMax.toFixed(0)} W* (${state.pvMaxTime})\n`;
-  text += `• Consum màxim: *${state.loadMax.toFixed(0)} W* (${state.loadMaxTime})\n`;
+  todayRows.push([['Pic solar', 'left', false], [formatValueWithUnit(state.pvMax.toFixed(0), 'W'), 'right', true], [formatTableTime(state.pvMaxTime), 'center', false]]);
+  todayRows.push([['Pic consum', 'left', false], [formatValueWithUnit(state.loadMax.toFixed(0), 'W'), 'right', true], [formatTableTime(state.loadMaxTime), 'center', false]]);
   if (state.gridExportMax > 0) {
-    text += `• Màx. excedent venut: *${state.gridExportMax.toFixed(0)} W* (${state.gridExportMaxTime})\n`;
+    todayRows.push([['Màx. venut', 'left', false], [formatValueWithUnit(state.gridExportMax.toFixed(0), 'W'), 'right', true], [formatTableTime(state.gridExportMaxTime), 'center', false]]);
   }
-  text += `\n`;
 
-  text += `🌤 *Estat del Cel i Meteorologia:*\n`;
-  text += `• Cel: *${sky.status}* (${sky.desc})\n`;
+  const todayTable = buildRichHtmlTable(
+    "📊 Balanç d'Avui",
+    [['Concepte', 'left'], ['Valor', 'right'], ['Hora', 'center']],
+    todayRows
+  );
+
+  const meteoRows = [];
   if (cumulusData.SolarRad !== undefined && cumulusData.SolarRad !== null) {
-    text += `• Radiació solar: *${cumulusData.SolarRad} W/m²*`;
-    if (cumulusData.HighSolarRadToday) {
-      text += ` (Màx: ${cumulusData.HighSolarRadToday} W/m² a les ${cumulusData.HighSolarRadTodayTime || '--'})`;
-    }
-    text += `\n`;
+    meteoRows.push([['Radiació', 'left', false], [formatValueWithUnit(cumulusData.SolarRad, 'W/m²'), 'right', true], ['Ara', 'center', false]]);
+  }
+  if (cumulusData.HighSolarRadToday !== undefined && cumulusData.HighSolarRadToday !== null && cumulusData.HighSolarRadToday !== '') {
+    meteoRows.push([['Radiació màx.', 'left', false], [formatValueWithUnit(cumulusData.HighSolarRadToday, 'W/m²'), 'right', true], [formatTableTime(cumulusData.HighSolarRadTodayTime), 'center', false]]);
   }
   if (cumulusData.SunshineHours !== undefined && cumulusData.SunshineHours !== null) {
-    text += `• Hores de sol avui: *${cumulusData.SunshineHours} h*\n`;
+    meteoRows.push([['Hores de sol', 'left', false], [formatValueWithUnit(cumulusData.SunshineHours, 'h'), 'right', true], ['—', 'center', false]]);
   }
-  text += `• 🌅 Sortida: *${daylightWindow.sunriseStr}* | 🌇 Posta: *${daylightWindow.sunsetStr}*\n`;
-  text += `━━━━━━━━━━━━━━\n`;
-  text += `🔄 _Actualitzat a les ${timeStr} (${sourceLabel})_`;
+  meteoRows.push([['🌅 Sortida', 'left', false], ['—', 'right', false], [formatTableTime(daylightWindow.sunriseStr), 'center', true]]);
+  meteoRows.push([['🌇 Posta', 'left', false], ['—', 'right', false], [formatTableTime(daylightWindow.sunsetStr), 'center', true]]);
 
-  return text;
+  const meteoTable = buildRichHtmlTable(
+    '☀️ Meteorologia (Davis VP2)',
+    [['Paràmetre', 'left'], ['Valor', 'right'], ['Hora', 'center']],
+    meteoRows
+  );
+
+  return [
+    `<h3>☀️ PANELL SOLAR EN DIRECTE</h3>`,
+    `<p><b>${escapeHtml(sky.status)}</b> · <i>${escapeHtml(sky.desc)}</i></p>`,
+    liveTable,
+    todayTable,
+    meteoTable,
+    `<footer>🔄 Actualitzat a les ${escapeHtml(timeStr)} (${escapeHtml(sourceLabel)})</footer>`
+  ].join('\n');
 }
 
 // ------------------------------------------------------------------------------
@@ -1168,16 +1294,8 @@ async function updateLiveDashboard(forceNew = false) {
     // Actualitzar estadístiques del dia
     updateDailyStats(pvKw, loadKw, gridKw, energyKwh);
 
-    // Format del text
-    const text = formatLiveDashboard(pvKw, loadKw, gridKw, cumulus, energyKwh, flow.source);
-
-    const opts = {
-      parse_mode: 'Markdown',
-      ...liveDashboardButtons
-    };
-    if (TELEGRAM_TOPIC_ID) {
-      opts.message_thread_id = TELEGRAM_TOPIC_ID;
-    }
+    // Format Rich HTML (3 taules natives)
+    const richHtml = formatLiveDashboard(pvKw, loadKw, gridKw, cumulus, energyKwh, flow.source);
 
     if (forceNew && state.liveMessageId) {
       try {
@@ -1191,12 +1309,7 @@ async function updateLiveDashboard(forceNew = false) {
 
     if (state.liveMessageId && !forceNew) {
       try {
-        await bot.editMessageText(text, {
-          chat_id: CHAT_ID,
-          message_id: state.liveMessageId,
-          parse_mode: 'Markdown',
-          ...liveDashboardButtons
-        });
+        await editTelegramRichMessage(CHAT_ID, state.liveMessageId, richHtml, liveDashboardButtons.reply_markup);
         saveMemory();
         console.log(`🔄 [LIVE] Panell actualitzat (#${state.liveMessageId}) a les ${new Date().toLocaleTimeString('ca-ES')} (PV: ${(pvKw*1000).toFixed(0)}W, Casa: ${(loadKw*1000).toFixed(0)}W, Xarxa: ${(gridKw*1000).toFixed(0)}W).`);
         return;
@@ -1225,7 +1338,7 @@ async function updateLiveDashboard(forceNew = false) {
     }
 
     // Si no hi havia missatge previ o Telegram ha confirmat que no es pot editar, enviem-ne un de nou
-    const sent = await bot.sendMessage(CHAT_ID, text, opts);
+    const sent = await sendTelegramRichMessage(CHAT_ID, richHtml, TELEGRAM_TOPIC_ID, liveDashboardButtons.reply_markup);
     state.liveMessageId = sent.message_id;
     saveMemory();
     console.log(`✨ [LIVE] Nou panell solar creat (#${sent.message_id}) al tema ${TELEGRAM_TOPIC_ID || 'general'}.`);
@@ -1238,53 +1351,6 @@ async function updateLiveDashboard(forceNew = false) {
 // ------------------------------------------------------------------------------
 // Resum Diari al Final del Dia (Posta de Sol) - Telegram Rich Messages (Bot API 10.1+)
 // ------------------------------------------------------------------------------
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function formatTableTime(timeStr) {
-  if (!timeStr) return '—';
-  const match = String(timeStr).match(/\d{1,2}:\d{2}/);
-  if (match) {
-    const [h, m] = match[0].split(':');
-    return `${h.padStart(2, '0')}:${m}`;
-  }
-  return '—';
-}
-
-function buildRichHtmlTable(caption, headers, rows) {
-  const headerCells = headers
-    .map(([label, align]) => `<th align="${align}">${escapeHtml(label)}</th>`)
-    .join('');
-
-  const bodyRows = rows.map((row) => {
-    const cells = row
-      .map(([content, align, isBold]) => {
-        const safe = escapeHtml(content);
-        const formatted = isBold && content !== '—' ? `<b>${safe}</b>` : safe;
-        return `<td align="${align}">${formatted}</td>`;
-      })
-      .join('');
-    return `<tr>${cells}</tr>`;
-  });
-
-  return [
-    `<table bordered striped compact>`,
-    `<caption><b>${escapeHtml(caption)}</b></caption>`,
-    `<tr>${headerCells}</tr>`,
-    ...bodyRows,
-    `</table>`
-  ].join('\n');
-}
-
-function formatValueWithUnit(value, unit) {
-  // Espai no separable (NBSP) per evitar que la unitat (W, kWh, W/m², h) salti a una línia inferior al mòbil
-  return `${value}\u00A0${unit}`;
-}
 
 function formatDailySummaryRichHtml({
   dateStr,
@@ -1350,25 +1416,6 @@ function formatDailySummaryRichHtml({
     meteoTable,
     `<footer>🌙 Posta de sol completada. Monitoratge pausat fins a la sortida de sol (~${escapeHtml(nextSunrise)} h). Bona nit!</footer>`
   ].join('\n');
-}
-
-async function sendTelegramRichMessage(chatId, html, threadId = null) {
-  const payload = {
-    chat_id: chatId,
-    rich_message: { html }
-  };
-  if (threadId) payload.message_thread_id = threadId;
-
-  const response = await axios.post(
-    `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendRichMessage`,
-    payload,
-    { timeout: 15000 }
-  );
-
-  if (!response.data || !response.data.ok) {
-    throw new Error(`Telegram sendRichMessage error: ${JSON.stringify(response.data)}`);
-  }
-  return response.data.result;
 }
 
 async function sendDailySummary(daylightWindow) {
