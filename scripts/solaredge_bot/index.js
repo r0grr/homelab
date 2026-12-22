@@ -1236,8 +1236,141 @@ async function updateLiveDashboard(forceNew = false) {
 }
 
 // ------------------------------------------------------------------------------
-// Resum Diari al Final del Dia (Posta de Sol)
+// Resum Diari al Final del Dia (Posta de Sol) - Telegram Rich Messages (Bot API 10.1+)
 // ------------------------------------------------------------------------------
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatTableTime(timeStr) {
+  if (!timeStr) return '—';
+  const match = String(timeStr).match(/\d{1,2}:\d{2}/);
+  if (match) {
+    const [h, m] = match[0].split(':');
+    return `${h.padStart(2, '0')}:${m}`;
+  }
+  return '—';
+}
+
+function buildRichHtmlTable(caption, headers, rows) {
+  const headerCells = headers
+    .map(([label, align]) => `<th align="${align}">${escapeHtml(label)}</th>`)
+    .join('');
+
+  const bodyRows = rows.map((row) => {
+    const cells = row
+      .map(([content, align, isBold]) => {
+        const safe = escapeHtml(content);
+        const formatted = isBold && content !== '—' ? `<b>${safe}</b>` : safe;
+        return `<td align="${align}">${formatted}</td>`;
+      })
+      .join('');
+    return `<tr>${cells}</tr>`;
+  });
+
+  return [
+    `<table bordered striped compact>`,
+    `<caption><b>${escapeHtml(caption)}</b></caption>`,
+    `<tr>${headerCells}</tr>`,
+    ...bodyRows,
+    `</table>`
+  ].join('\n');
+}
+
+function formatValueWithUnit(value, unit) {
+  // Espai no separable (NBSP) per evitar que la unitat (W, kWh, W/m², h) salti a una línia inferior al mòbil
+  return `${value}\u00A0${unit}`;
+}
+
+function formatDailySummaryRichHtml({
+  dateStr,
+  energyKwh,
+  pvMaxW,
+  pvMaxTime,
+  avgPvW,
+  loadMaxW,
+  loadMaxTime,
+  avgLoadW,
+  gridExportMaxW,
+  gridExportMaxTime,
+  gridImportMaxW,
+  gridImportMaxTime,
+  sunshineHours,
+  highSolarRad,
+  highSolarRadTime,
+  sunriseStr,
+  sunsetStr,
+  nextSunrise
+}) {
+  const solarTable = buildRichHtmlTable(
+    '⚡ Producció Solar',
+    [['Concepte', 'left'], ['Valor', 'right'], ['Hora', 'center']],
+    [
+      [['Energia', 'left', false], [formatValueWithUnit(Number(energyKwh || 0).toFixed(2), 'kWh'), 'right', true], ['—', 'center', false]],
+      [['Pic solar', 'left', false], [formatValueWithUnit(Number(pvMaxW || 0).toFixed(0), 'W'), 'right', true], [formatTableTime(pvMaxTime), 'center', false]],
+      [['Mitjana', 'left', false], [formatValueWithUnit(Number(avgPvW || 0).toFixed(0), 'W'), 'right', true], ['—', 'center', false]]
+    ]
+  );
+
+  const loadGridTable = buildRichHtmlTable(
+    '🏠 Consum i Balanç Xarxa',
+    [['Concepte', 'left'], ['Valor', 'right'], ['Hora', 'center']],
+    [
+      [['Pic consum', 'left', false], [formatValueWithUnit(Number(loadMaxW || 0).toFixed(0), 'W'), 'right', true], [formatTableTime(loadMaxTime), 'center', false]],
+      [['Mitjana', 'left', false], [formatValueWithUnit(Number(avgLoadW || 0).toFixed(0), 'W'), 'right', true], ['—', 'center', false]],
+      [['Màx. venut', 'left', false], [formatValueWithUnit(Number(gridExportMaxW || 0).toFixed(0), 'W'), 'right', true], [formatTableTime(gridExportMaxTime), 'center', false]],
+      [['Màx. comprat', 'left', false], [formatValueWithUnit(Number(gridImportMaxW || 0).toFixed(0), 'W'), 'right', true], [formatTableTime(gridImportMaxTime), 'center', false]]
+    ]
+  );
+
+  const radValue = highSolarRad !== undefined && highSolarRad !== null && highSolarRad !== '' && highSolarRad !== '--'
+    ? formatValueWithUnit(highSolarRad, 'W/m²')
+    : '—';
+
+  const meteoTable = buildRichHtmlTable(
+    '☀️ Meteorologia (Davis VP2)',
+    [['Paràmetre', 'left'], ['Valor', 'right'], ['Hora', 'center']],
+    [
+      [['Hores de sol', 'left', false], [formatValueWithUnit(sunshineHours || '0.0', 'h'), 'right', true], ['—', 'center', false]],
+      [['Radiació màx.', 'left', false], [radValue, 'right', true], [formatTableTime(highSolarRadTime), 'center', false]],
+      [['🌅 Sortida', 'left', false], ['—', 'right', false], [formatTableTime(sunriseStr), 'center', true]],
+      [['🌇 Posta', 'left', false], ['—', 'right', false], [formatTableTime(sunsetStr), 'center', true]]
+    ]
+  );
+
+  return [
+    `<h3>📋 RESUM DIARI DE GENERACIÓ SOLAR</h3>`,
+    `<p>📅 Data: <b>${escapeHtml(dateStr)}</b></p>`,
+    solarTable,
+    loadGridTable,
+    meteoTable,
+    `<footer>🌙 Posta de sol completada. Monitoratge pausat fins a la sortida de sol (~${escapeHtml(nextSunrise)} h). Bona nit!</footer>`
+  ].join('\n');
+}
+
+async function sendTelegramRichMessage(chatId, html, threadId = null) {
+  const payload = {
+    chat_id: chatId,
+    rich_message: { html }
+  };
+  if (threadId) payload.message_thread_id = threadId;
+
+  const response = await axios.post(
+    `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendRichMessage`,
+    payload,
+    { timeout: 15000 }
+  );
+
+  if (!response.data || !response.data.ok) {
+    throw new Error(`Telegram sendRichMessage error: ${JSON.stringify(response.data)}`);
+  }
+  return response.data.result;
+}
+
 async function sendDailySummary(daylightWindow) {
   try {
     await deleteLastAlert();
@@ -1250,42 +1383,35 @@ async function sendDailySummary(daylightWindow) {
 
     const todayStr = new Date().toLocaleDateString('ca-ES', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
-    let text = `📋 *RESUM DIARI DE GENERACIÓ SOLAR*\n`;
-    text += `📅 Data: *${todayStr}*\n`;
-    text += `━━━━━━━━━━━━━━\n`;
-    text += `⚡ *Producció Solar:*\n`;
-    text += `• Energia total generada: *${energyKwh ? energyKwh.toFixed(2) : (state.energyTodayKwh || 0).toFixed(2)} kWh*\n`;
-    text += `• Pic màxim solar: *${state.pvMax.toFixed(0)} W* (${state.pvMaxTime})\n`;
-    text += `• Mitjana diürna de producció: *${avgPv} W*\n\n`;
-
-    text += `🏠 *Consum de la Llar:*\n`;
-    text += `• Pic màxim de consum: *${state.loadMax.toFixed(0)} W* (${state.loadMaxTime})\n`;
-    text += `• Consum mitjà: *${avgLoad} W*\n\n`;
-
-    text += `🔌 *Balanç amb la Xarxa:*\n`;
-    text += `• Pic màxim venut (excedent): *${state.gridExportMax.toFixed(0)} W* (${state.gridExportMaxTime})\n`;
-    text += `• Pic màxim comprat: *${state.gridImportMax.toFixed(0)} W* (${state.gridImportMaxTime})\n\n`;
-
-    text += `☀️ *Meteorologia Solar (Davis VP2):*\n`;
-    text += `• Hores de sol efectives: *${cumulus.SunshineHours || '0.0'} h*\n`;
-    text += `• Radiació solar màxima: *${cumulus.HighSolarRadToday || '--'} W/m²* (${cumulus.HighSolarRadTodayTime || '--'})\n`;
-    text += `• 🌅 Sortida de sol: *${daylightWindow?.sunriseStr || cumulus.Sunrise || '--:--'}*\n`;
-    text += `• 🌇 Posta de sol: *${daylightWindow?.sunsetStr || cumulus.Sunset || '--:--'}*\n`;
-    text += `━━━━━━━━━━━━━━\n`;
-
     // Càlcul de la sortida de sol de demà per a la informació de repòs nocturn
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
     const tomorrowWindow = getDaylightWindow(tomorrow);
     const nextSunrise = tomorrowWindow ? tomorrowWindow.sunriseStr : (daylightWindow ? daylightWindow.sunriseStr : '07:30');
 
-    text += `🌙 _Posta de sol completada. Monitoratge pausat fins a la sortida de sol (~${nextSunrise} h). Bona nit!_`;
+    const richHtml = formatDailySummaryRichHtml({
+      dateStr: todayStr,
+      energyKwh: energyKwh ? energyKwh : (state.energyTodayKwh || 0),
+      pvMaxW: state.pvMax,
+      pvMaxTime: state.pvMaxTime,
+      avgPvW: avgPv,
+      loadMaxW: state.loadMax,
+      loadMaxTime: state.loadMaxTime,
+      avgLoadW: avgLoad,
+      gridExportMaxW: state.gridExportMax,
+      gridExportMaxTime: state.gridExportMaxTime,
+      gridImportMaxW: state.gridImportMax,
+      gridImportMaxTime: state.gridImportMaxTime,
+      sunshineHours: cumulus.SunshineHours || '0.0',
+      highSolarRad: cumulus.HighSolarRadToday || '--',
+      highSolarRadTime: cumulus.HighSolarRadTodayTime || '--',
+      sunriseStr: daylightWindow?.sunriseStr || cumulus.Sunrise || '--:--',
+      sunsetStr: daylightWindow?.sunsetStr || cumulus.Sunset || '--:--',
+      nextSunrise
+    });
 
-    const opts = { parse_mode: 'Markdown' };
-    if (TELEGRAM_TOPIC_ID) opts.message_thread_id = TELEGRAM_TOPIC_ID;
-
-    await bot.sendMessage(CHAT_ID, text, opts);
-    console.log(`📊 [SUMMARY] Resum diari de generació enviat correctament després de la posta de sol (${daylightWindow?.sunsetStr || 'vespre'}).`);
+    await sendTelegramRichMessage(CHAT_ID, richHtml, TELEGRAM_TOPIC_ID);
+    console.log(`📊 [SUMMARY] Resum diari de generació enviat correctament (Rich Message) després de la posta de sol (${daylightWindow?.sunsetStr || 'vespre'}).`);
 
     // Esborra el panell viu que s'anava actualitzant cada 10 min per deixar el xat net amb només el resum
     if (state.liveMessageId) {
