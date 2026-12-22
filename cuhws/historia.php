@@ -13,7 +13,7 @@ if (!in_array($selected_year, $available_years)) {
 }
 $total_years_record = $current_year - 2006 + 1;
 
-$selected_month = isset($_GET['month']) ? $_GET['month'] : 'all';
+$selected_month = isset($_GET['month']) ? trim((string)$_GET['month']) : 'all';
 
 $months_cat = [
     'all' => 'Resum Anual',
@@ -30,6 +30,13 @@ $months_cat = [
     '11' => 'Novembre',
     '12' => 'Desembre'
 ];
+
+if ($selected_month !== 'all') {
+    $selected_month = str_pad($selected_month, 2, '0', STR_PAD_LEFT);
+}
+if (!array_key_exists($selected_month, $months_cat)) {
+    $selected_month = 'all';
+}
 
 $report_content = "";
 $report_title = "";
